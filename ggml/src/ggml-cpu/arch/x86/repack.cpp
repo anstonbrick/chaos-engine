@@ -6771,4 +6771,275 @@ void ggml_gemm_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         ggml_gemv_q4_K_4x4_q8_K(n, s + (size_t)y * bs, bs, vx, a_ptr_start + (size_t)y * nb, nr - y, nc);
     }
 }
+
+static inline __m128 iq4_nl_4x4_compute1(
+        const block_iq4_nlx4 & b,
+        const block_q8_0 & a,
+        const __m128i lut,
+        const __m128i mask,
+        const __m128i one) {
+    const __m128i xlo  = _mm_loadu_si128((const __m128i *)(a.qs + 0));
+    const __m128i xhi  = _mm_loadu_si128((const __m128i *)(a.qs + 16));
+    const __m128i axlo = _mm_abs_epi8(xlo);
+    const __m128i axhi = _mm_abs_epi8(xhi);
+
+    __m128i sumi = _mm_setzero_si128();
+    #define IQ4_NL_4X4_STEP1(K) do { \
+        const __m128i q  = _mm_loadu_si128((const __m128i *)(b.qs + (K) * 16)); \
+        const __m128i wl = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask)); \
+        const __m128i wh = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask)); \
+        const __m128i xl = _mm_shuffle_epi32(xlo,  _MM_SHUFFLE((K), (K), (K), (K))); \
+        const __m128i xh = _mm_shuffle_epi32(xhi,  _MM_SHUFFLE((K), (K), (K), (K))); \
+        const __m128i al = _mm_shuffle_epi32(axlo, _MM_SHUFFLE((K), (K), (K), (K))); \
+        const __m128i ah = _mm_shuffle_epi32(axhi, _MM_SHUFFLE((K), (K), (K), (K))); \
+        const __m128i pl = _mm_maddubs_epi16(al, _mm_sign_epi8(wl, xl)); \
+        const __m128i ph = _mm_maddubs_epi16(ah, _mm_sign_epi8(wh, xh)); \
+        sumi = _mm_add_epi32(sumi, _mm_madd_epi16(pl, one)); \
+        sumi = _mm_add_epi32(sumi, _mm_madd_epi16(ph, one)); \
+    } while (0)
+    IQ4_NL_4X4_STEP1(0);
+    IQ4_NL_4X4_STEP1(1);
+    IQ4_NL_4X4_STEP1(2);
+    IQ4_NL_4X4_STEP1(3);
+    #undef IQ4_NL_4X4_STEP1
+
+    const __m128 vd = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)b.d));
+    const __m128 va = _mm_set1_ps(GGML_CPU_FP16_TO_FP32(a.d));
+    return _mm_mul_ps(_mm_cvtepi32_ps(sumi), _mm_mul_ps(vd, va));
+}
+
+template <int K>
+static inline void iq4_nl_4x4_computeK(
+        const block_iq4_nlx4 & b,
+        const block_q8_0 * const * a,
+        __m128 out[K],
+        const __m128i lut,
+        const __m128i mask,
+        const __m128i one) {
+    __m128i xlo[K], xhi[K], axlo[K], axhi[K], sumi[K];
+    for (int t = 0; t < K; ++t) {
+        xlo[t]  = _mm_loadu_si128((const __m128i *)(a[t]->qs + 0));
+        xhi[t]  = _mm_loadu_si128((const __m128i *)(a[t]->qs + 16));
+        axlo[t] = _mm_abs_epi8(xlo[t]);
+        axhi[t] = _mm_abs_epi8(xhi[t]);
+        sumi[t] = _mm_setzero_si128();
+    }
+
+    #define IQ4_NL_4X4_STEPK(J) do { \
+        const __m128i q  = _mm_loadu_si128((const __m128i *)(b.qs + (J) * 16)); \
+        const __m128i wl = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask)); \
+        const __m128i wh = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask)); \
+        for (int t = 0; t < K; ++t) { \
+            const __m128i xl = _mm_shuffle_epi32(xlo[t],  _MM_SHUFFLE((J), (J), (J), (J))); \
+            const __m128i xh = _mm_shuffle_epi32(xhi[t],  _MM_SHUFFLE((J), (J), (J), (J))); \
+            const __m128i al = _mm_shuffle_epi32(axlo[t], _MM_SHUFFLE((J), (J), (J), (J))); \
+            const __m128i ah = _mm_shuffle_epi32(axhi[t], _MM_SHUFFLE((J), (J), (J), (J))); \
+            const __m128i pl = _mm_maddubs_epi16(al, _mm_sign_epi8(wl, xl)); \
+            const __m128i ph = _mm_maddubs_epi16(ah, _mm_sign_epi8(wh, xh)); \
+            sumi[t] = _mm_add_epi32(sumi[t], _mm_madd_epi16(pl, one)); \
+            sumi[t] = _mm_add_epi32(sumi[t], _mm_madd_epi16(ph, one)); \
+        } \
+    } while (0)
+    IQ4_NL_4X4_STEPK(0);
+    IQ4_NL_4X4_STEPK(1);
+    IQ4_NL_4X4_STEPK(2);
+    IQ4_NL_4X4_STEPK(3);
+    #undef IQ4_NL_4X4_STEPK
+
+    const __m128 vd = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)b.d));
+    for (int t = 0; t < K; ++t) {
+        const __m128 va = _mm_set1_ps(GGML_CPU_FP16_TO_FP32(a[t]->d));
+        out[t] = _mm_mul_ps(_mm_cvtepi32_ps(sumi[t]), _mm_mul_ps(vd, va));
+    }
+}
+
+static inline void iq4_nl_4x4_compute4_packed(
+        const block_iq4_nlx4 & b,
+        const block_q8_0x4 & a,
+        __m128 out[4],
+        const __m128i lut,
+        const __m128i mask,
+        const __m128i one) {
+    __m128i sumi[4] = {
+        _mm_setzero_si128(),
+        _mm_setzero_si128(),
+        _mm_setzero_si128(),
+        _mm_setzero_si128(),
+    };
+
+    for (int j = 0; j < 4; ++j) {
+        const __m128i q   = _mm_loadu_si128((const __m128i *)(b.qs + j * 16));
+        const __m128i wl  = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask));
+        const __m128i wh  = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask));
+        const __m128i xlo = _mm_loadu_si128((const __m128i *)(a.qs + j * 16));
+        const __m128i xhi = _mm_loadu_si128((const __m128i *)(a.qs + 64 + j * 16));
+        const __m128i alo = _mm_abs_epi8(xlo);
+        const __m128i ahi = _mm_abs_epi8(xhi);
+
+        #define IQ4_NL_PACK_M(M) do { \
+            const __m128i xl = _mm_shuffle_epi32(xlo, _MM_SHUFFLE((M), (M), (M), (M))); \
+            const __m128i xh = _mm_shuffle_epi32(xhi, _MM_SHUFFLE((M), (M), (M), (M))); \
+            const __m128i al = _mm_shuffle_epi32(alo, _MM_SHUFFLE((M), (M), (M), (M))); \
+            const __m128i ah = _mm_shuffle_epi32(ahi, _MM_SHUFFLE((M), (M), (M), (M))); \
+            const __m128i pl = _mm_maddubs_epi16(al, _mm_sign_epi8(wl, xl)); \
+            const __m128i ph = _mm_maddubs_epi16(ah, _mm_sign_epi8(wh, xh)); \
+            sumi[M] = _mm_add_epi32(sumi[M], _mm_madd_epi16(pl, one)); \
+            sumi[M] = _mm_add_epi32(sumi[M], _mm_madd_epi16(ph, one)); \
+        } while (0)
+        IQ4_NL_PACK_M(0);
+        IQ4_NL_PACK_M(1);
+        IQ4_NL_PACK_M(2);
+        IQ4_NL_PACK_M(3);
+        #undef IQ4_NL_PACK_M
+    }
+
+    const __m128 vd = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)b.d));
+    const __m128 va = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)a.d));
+    out[0] = _mm_mul_ps(_mm_cvtepi32_ps(sumi[0]), _mm_mul_ps(vd, _mm_shuffle_ps(va, va, _MM_SHUFFLE(0, 0, 0, 0))));
+    out[1] = _mm_mul_ps(_mm_cvtepi32_ps(sumi[1]), _mm_mul_ps(vd, _mm_shuffle_ps(va, va, _MM_SHUFFLE(1, 1, 1, 1))));
+    out[2] = _mm_mul_ps(_mm_cvtepi32_ps(sumi[2]), _mm_mul_ps(vd, _mm_shuffle_ps(va, va, _MM_SHUFFLE(2, 2, 2, 2))));
+    out[3] = _mm_mul_ps(_mm_cvtepi32_ps(sumi[3]), _mm_mul_ps(vd, _mm_shuffle_ps(va, va, _MM_SHUFFLE(3, 3, 3, 3))));
+}
+
+void ggml_gemv_iq4_nl_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    if (!ggml_cpu_has_ssse3() || !ggml_cpu_has_avx() || !ggml_cpu_has_f16c() || ggml_cpu_has_avx2()) {
+        ggml_gemv_iq4_nl_4x4_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+    const int nb = n / QK4_NL;
+    const block_iq4_nlx4 * b_ptr_start = (const block_iq4_nlx4 *)vx;
+    const block_q8_0     * a_ptr_start = (const block_q8_0 *)vy;
+    const __m128i lut  = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i one  = _mm_set1_epi16(1);
+
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(n % QK4_NL == 0);
+
+    for (int y = 0; y < nr; ++y) {
+        const block_q8_0 * a_ptr = a_ptr_start + (size_t)y * nb;
+        float * s_row = s + (size_t)y * bs;
+        for (int x = 0; x < nc / 4; ++x) {
+            const block_iq4_nlx4 * b_ptr = b_ptr_start + (size_t)x * nb;
+            __m128 sum = _mm_setzero_ps();
+            for (int l = 0; l < nb; ++l) {
+                sum = _mm_add_ps(sum, iq4_nl_4x4_compute1(b_ptr[l], a_ptr[l], lut, mask, one));
+            }
+            _mm_storeu_ps(s_row + x * 4, sum);
+        }
+    }
+}
+
+template <int K>
+static inline void iq4_nl_4x4_gemm_scattered_K(
+        int nb,
+        float * const * s_ptrs,
+        const block_iq4_nlx4 * b_ptr_start,
+        const block_q8_0 * const * a_ptrs,
+        int nc,
+        const __m128i lut,
+        const __m128i mask,
+        const __m128i one) {
+    for (int x = 0; x < nc / 4; ++x) {
+        const block_iq4_nlx4 * b_ptr = b_ptr_start + (size_t)x * nb;
+        __m128 sum[K];
+        for (int t = 0; t < K; ++t) {
+            sum[t] = _mm_setzero_ps();
+        }
+        for (int l = 0; l < nb; ++l) {
+            const block_q8_0 * ab[K];
+            for (int t = 0; t < K; ++t) {
+                ab[t] = a_ptrs[t] + l;
+            }
+            __m128 tmp[K];
+            iq4_nl_4x4_computeK<K>(b_ptr[l], ab, tmp, lut, mask, one);
+            for (int t = 0; t < K; ++t) {
+                sum[t] = _mm_add_ps(sum[t], tmp[t]);
+            }
+        }
+        for (int t = 0; t < K; ++t) {
+            _mm_storeu_ps(s_ptrs[t] + x * 4, sum[t]);
+        }
+    }
+}
+
+void ggml_gemm_iq4_nl_4x4_q8_0_scattered(int n, float * const * s_ptrs, const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int nr, int nc) {
+    const int nb = n / QK4_NL;
+    const block_iq4_nlx4 * b_ptr_start = (const block_iq4_nlx4 *)vx;
+    const __m128i lut  = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i one  = _mm_set1_epi16(1);
+
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(n % QK4_NL == 0);
+
+    int y = 0;
+    for (; y + 3 < nr; y += 4) {
+        const block_q8_0 * ab[4] = {
+            (const block_q8_0 *)vy_ptrs[y + 0],
+            (const block_q8_0 *)vy_ptrs[y + 1],
+            (const block_q8_0 *)vy_ptrs[y + 2],
+            (const block_q8_0 *)vy_ptrs[y + 3],
+        };
+        iq4_nl_4x4_gemm_scattered_K<4>(nb, s_ptrs + y, b_ptr_start, ab, nc, lut, mask, one);
+    }
+    const int rem = nr - y;
+    if (rem == 3) {
+        const block_q8_0 * ab[3] = {
+            (const block_q8_0 *)vy_ptrs[y + 0],
+            (const block_q8_0 *)vy_ptrs[y + 1],
+            (const block_q8_0 *)vy_ptrs[y + 2],
+        };
+        iq4_nl_4x4_gemm_scattered_K<3>(nb, s_ptrs + y, b_ptr_start, ab, nc, lut, mask, one);
+    } else if (rem == 2) {
+        const block_q8_0 * ab[2] = {
+            (const block_q8_0 *)vy_ptrs[y + 0],
+            (const block_q8_0 *)vy_ptrs[y + 1],
+        };
+        iq4_nl_4x4_gemm_scattered_K<2>(nb, s_ptrs + y, b_ptr_start, ab, nc, lut, mask, one);
+    } else if (rem == 1) {
+        ggml_gemv_iq4_nl_4x4_q8_0(n, s_ptrs[y], 0, vx, vy_ptrs[y], 1, nc);
+    }
+}
+
+void ggml_gemm_iq4_nl_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    if (!ggml_cpu_has_ssse3() || !ggml_cpu_has_avx() || !ggml_cpu_has_f16c() || ggml_cpu_has_avx2()) {
+        ggml_gemm_iq4_nl_4x4_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+    const int nb = n / QK4_NL;
+    const block_iq4_nlx4 * b_ptr_start = (const block_iq4_nlx4 *)vx;
+    const block_q8_0x4   * a_ptr_start = (const block_q8_0x4 *)vy;
+    const __m128i lut  = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i one  = _mm_set1_epi16(1);
+
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(nr % 4 == 0);
+    GGML_ASSERT(n % QK4_NL == 0);
+
+    for (int y = 0; y < nr / 4; ++y) {
+        const block_q8_0x4 * a_ptr = a_ptr_start + (size_t)y * nb;
+        for (int x = 0; x < nc / 4; ++x) {
+            const block_iq4_nlx4 * b_ptr = b_ptr_start + (size_t)x * nb;
+            __m128 sum[4] = {
+                _mm_setzero_ps(),
+                _mm_setzero_ps(),
+                _mm_setzero_ps(),
+                _mm_setzero_ps(),
+            };
+            for (int l = 0; l < nb; ++l) {
+                __m128 tmp[4];
+                iq4_nl_4x4_compute4_packed(b_ptr[l], a_ptr[l], tmp, lut, mask, one);
+                sum[0] = _mm_add_ps(sum[0], tmp[0]);
+                sum[1] = _mm_add_ps(sum[1], tmp[1]);
+                sum[2] = _mm_add_ps(sum[2], tmp[2]);
+                sum[3] = _mm_add_ps(sum[3], tmp[3]);
+            }
+            for (int m = 0; m < 4; ++m) {
+                _mm_storeu_ps(s + (size_t)(y * 4 + m) * bs + x * 4, sum[m]);
+            }
+        }
+    }
+}
 #endif
