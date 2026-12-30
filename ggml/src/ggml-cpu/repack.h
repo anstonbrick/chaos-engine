@@ -45,6 +45,14 @@ using block_q8_0x4 = block<8, 4>;
 using block_q8_0x8 = block<8, 8>;
 using block_q8_0x16 = block<8, 16>;
 
+struct block_q4_Kx4 {
+    ggml_half d[4];       // super-block scale for 4 rows
+    ggml_half dmin[4];    // super-block min scale for 4 rows
+    uint8_t   scales[48]; // bit-packed 6-bit scales & mins for 4 rows x 8 sub-blocks
+    uint8_t   qs[512];    // 4-bit quants: q[8][4][16]
+};
+
+static_assert(sizeof(block_q4_Kx4) == 4 * sizeof(block_q4_K), "wrong q4_Kx4 block size/padding");
 struct block_q4_Kx8 {
     ggml_half d[8];      // super-block scale for quantized scales
     ggml_half dmin[8];   // super-block scale for quantized mins
@@ -251,6 +259,13 @@ void ggml_gemm_q4_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_gemm_q8_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+#endif
+
+#if defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__)
+void ggml_gemv_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_q4_K_4x4_q8_K_scattered(int n, float * const * s_ptrs, const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int nr, int nc);
+int  ggml_cpu_try_fuse_moe_q4k_4x4(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, const struct ggml_cplan * cplan);
 #endif
 
 #if defined(__cplusplus)

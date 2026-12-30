@@ -6536,3 +6536,239 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #endif
 }
+
+#if defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__)
+static inline __m128i q4_K_4x4_reduce4(__m128i a, __m128i b, __m128i c, __m128i d) {
+    const __m128i x = _mm_add_epi32(_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
+    const __m128i y = _mm_add_epi32(_mm_unpacklo_epi32(c, d), _mm_unpackhi_epi32(c, d));
+    return _mm_add_epi32(_mm_unpacklo_epi64(x, y), _mm_unpackhi_epi64(x, y));
+}
+
+// scales[48] layout (4 rows r=0..3, 8 sub-blocks s=0..7):
+//   [0..15]  : byte s*4+r = (sc[s][r] & 63) | (((sc[s+4][r] >> 4) & 3) << 6)
+//   [16..31] : byte s*4+r = (m[r][s]  & 63) | (((m[r][s+4]  >> 4) & 3) << 6)
+//   [32..47] : byte s*4+r = (sc[s+4][r] & 15) | ((m[r][s+4] & 15) << 4)
+static inline void q4_K_4x4_unpack_sc_m(const uint8_t * scales,
+                                        uint32_t sc_out[8],
+                                        uint32_t m_out[8]) {
+    const __m128i mask63 = _mm_set1_epi8(0x3f);
+    const __m128i mask15 = _mm_set1_epi8(0x0f);
+    const __m128i mask48 = _mm_set1_epi8(0x30);
+
+    const __m128i s0 = _mm_loadu_si128((const __m128i *)(scales + 0));
+    const __m128i m0 = _mm_loadu_si128((const __m128i *)(scales + 16));
+    const __m128i sm = _mm_loadu_si128((const __m128i *)(scales + 32));
+
+    const __m128i sc03 = _mm_and_si128(s0, mask63);
+    const __m128i sc47 = _mm_or_si128(_mm_and_si128(sm, mask15),
+                                      _mm_and_si128(_mm_srli_epi16(s0, 2), mask48));
+    const __m128i m03  = _mm_and_si128(m0, mask63);
+    const __m128i m47  = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(sm, 4), mask15),
+                                      _mm_and_si128(_mm_srli_epi16(m0, 2), mask48));
+
+    _mm_storeu_si128((__m128i *)(sc_out + 0), sc03);
+    _mm_storeu_si128((__m128i *)(sc_out + 4), sc47);
+    _mm_storeu_si128((__m128i *)(m_out + 0),  m03);
+    _mm_storeu_si128((__m128i *)(m_out + 4),  m47);
+}
+
+static inline __m128 q4_K_4x4_compute1(const block_q4_Kx4 & p, const block_q8_K & a) {
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i one  = _mm_set1_epi16(1);
+
+    uint32_t sc[8], mv[8];
+    q4_K_4x4_unpack_sc_m(p.scales, sc, mv);
+
+    __m128i acc   = _mm_setzero_si128();
+    __m128i m_acc = _mm_setzero_si128();
+
+    for (int s = 0; s < 8; ++s) {
+        const __m128i x0 = _mm_loadu_si128((const __m128i *)(a.qs + s * 32));
+        const __m128i x1 = _mm_loadu_si128((const __m128i *)(a.qs + s * 32 + 16));
+        __m128i dot[4];
+        const uint8_t * qp = p.qs + s * 64;
+        for (int r = 0; r < 4; ++r) {
+            const __m128i v  = _mm_loadu_si128((const __m128i *)(qp + r * 16));
+            const __m128i lo = _mm_and_si128(v, mask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+            dot[r] = _mm_madd_epi16(_mm_add_epi16(_mm_maddubs_epi16(lo, x0),
+                                                  _mm_maddubs_epi16(hi, x1)),
+                                    one);
+        }
+        const __m128i sv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)sc[s]));
+        acc = _mm_add_epi32(acc, _mm_mullo_epi32(q4_K_4x4_reduce4(dot[0], dot[1], dot[2], dot[3]), sv));
+
+        const int32_t bsum = (int32_t)a.bsums[s * 2] + (int32_t)a.bsums[s * 2 + 1];
+        const __m128i mvec = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)mv[s]));
+        m_acc = _mm_add_epi32(m_acc, _mm_mullo_epi32(mvec, _mm_set1_epi32(bsum)));
+    }
+
+    const __m128 vd = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)p.d));
+    const __m128 vm = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)p.dmin));
+    const __m128 vdot = _mm_mul_ps(_mm_cvtepi32_ps(acc), vd);
+    const __m128 vmin = _mm_mul_ps(_mm_cvtepi32_ps(m_acc), vm);
+    return _mm_mul_ps(_mm_sub_ps(vdot, vmin), _mm_set1_ps(a.d));
+}
+
+template <int K>
+static inline void q4_K_4x4_computeK(const block_q4_Kx4 & p, const block_q8_K * const a[K], __m128 out[K]) {
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    const __m128i one  = _mm_set1_epi16(1);
+
+    uint32_t sc[8], mv[8];
+    q4_K_4x4_unpack_sc_m(p.scales, sc, mv);
+
+    __m128i acc[K];
+    for (int k = 0; k < K; ++k) {
+        acc[k] = _mm_setzero_si128();
+    }
+
+    for (int s = 0; s < 8; ++s) {
+        __m128i lo[4], hi[4];
+        const uint8_t * qp = p.qs + s * 64;
+        for (int r = 0; r < 4; ++r) {
+            const __m128i v = _mm_loadu_si128((const __m128i *)(qp + r * 16));
+            lo[r] = _mm_and_si128(v, mask);
+            hi[r] = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+        }
+        const __m128i sv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)sc[s]));
+        for (int k = 0; k < K; ++k) {
+            const __m128i x0 = _mm_loadu_si128((const __m128i *)(a[k]->qs + s * 32));
+            const __m128i x1 = _mm_loadu_si128((const __m128i *)(a[k]->qs + s * 32 + 16));
+            __m128i dot[4];
+            for (int r = 0; r < 4; ++r) {
+                dot[r] = _mm_madd_epi16(_mm_add_epi16(_mm_maddubs_epi16(lo[r], x0),
+                                                      _mm_maddubs_epi16(hi[r], x1)),
+                                        one);
+            }
+            acc[k] = _mm_add_epi32(acc[k], _mm_mullo_epi32(q4_K_4x4_reduce4(dot[0], dot[1], dot[2], dot[3]), sv));
+        }
+    }
+
+    const __m128 vd = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)p.d));
+    const __m128 vm = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)p.dmin));
+    for (int k = 0; k < K; ++k) {
+        __m128i m_acc = _mm_setzero_si128();
+        for (int s = 0; s < 8; ++s) {
+            const int32_t bsum = (int32_t)a[k]->bsums[s * 2] + (int32_t)a[k]->bsums[s * 2 + 1];
+            const __m128i mvec = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)mv[s]));
+            m_acc = _mm_add_epi32(m_acc, _mm_mullo_epi32(mvec, _mm_set1_epi32(bsum)));
+        }
+        const __m128 vdot = _mm_mul_ps(_mm_cvtepi32_ps(acc[k]), vd);
+        const __m128 vmin = _mm_mul_ps(_mm_cvtepi32_ps(m_acc), vm);
+        out[k] = _mm_mul_ps(_mm_sub_ps(vdot, vmin), _mm_set1_ps(a[k]->d));
+    }
+}
+
+void ggml_gemv_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const block_q4_Kx4 * b_ptr_start = (const block_q4_Kx4 *)vx;
+    const block_q8_K   * a_ptr_start = (const block_q8_K *)vy;
+
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(n % QK_K == 0);
+
+    for (int y = 0; y < nr; ++y) {
+        const block_q8_K * a_ptr = a_ptr_start + (size_t)y * nb;
+        float * s_row = s + (size_t)y * bs;
+        for (int x = 0; x < nc / 4; ++x) {
+            const block_q4_Kx4 * b_ptr = b_ptr_start + (size_t)x * nb;
+            __m128 sum = _mm_setzero_ps();
+            for (int b = 0; b < nb; ++b) {
+                sum = _mm_add_ps(sum, q4_K_4x4_compute1(b_ptr[b], a_ptr[b]));
+            }
+            _mm_storeu_ps(s_row + x * 4, sum);
+        }
+    }
+}
+
+template <int K>
+static inline void q4_K_4x4_gemm_scattered_K(int nb, float * const * s_ptrs, const block_q4_Kx4 * b_ptr_start, const block_q8_K * const * a_ptrs, int nc) {
+    for (int x = 0; x < nc / 4; ++x) {
+        const block_q4_Kx4 * b_ptr = b_ptr_start + (size_t)x * nb;
+        __m128 sum[K];
+        for (int k = 0; k < K; ++k) {
+            sum[k] = _mm_setzero_ps();
+        }
+        for (int b = 0; b < nb; ++b) {
+            const block_q8_K * ab[K];
+            for (int k = 0; k < K; ++k) {
+                ab[k] = a_ptrs[k] + b;
+            }
+            __m128 tmp[K];
+            q4_K_4x4_computeK<K>(b_ptr[b], ab, tmp);
+            for (int k = 0; k < K; ++k) {
+                sum[k] = _mm_add_ps(sum[k], tmp[k]);
+            }
+        }
+        for (int k = 0; k < K; ++k) {
+            _mm_storeu_ps(s_ptrs[k] + x * 4, sum[k]);
+        }
+    }
+}
+
+void ggml_gemm_q4_K_4x4_q8_K_scattered(int n, float * const * s_ptrs, const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int nr, int nc) {
+    const int nb = n / QK_K;
+    const block_q4_Kx4 * b_ptr_start = (const block_q4_Kx4 *)vx;
+
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(n % QK_K == 0);
+
+    int y = 0;
+    for (; y + 3 < nr; y += 4) {
+        const block_q8_K * ab[4] = {
+            (const block_q8_K *)vy_ptrs[y + 0],
+            (const block_q8_K *)vy_ptrs[y + 1],
+            (const block_q8_K *)vy_ptrs[y + 2],
+            (const block_q8_K *)vy_ptrs[y + 3],
+        };
+        q4_K_4x4_gemm_scattered_K<4>(nb, s_ptrs + y, b_ptr_start, ab, nc);
+    }
+    const int rem = nr - y;
+    if (rem == 3) {
+        const block_q8_K * ab[3] = {
+            (const block_q8_K *)vy_ptrs[y + 0],
+            (const block_q8_K *)vy_ptrs[y + 1],
+            (const block_q8_K *)vy_ptrs[y + 2],
+        };
+        q4_K_4x4_gemm_scattered_K<3>(nb, s_ptrs + y, b_ptr_start, ab, nc);
+    } else if (rem == 2) {
+        const block_q8_K * ab[2] = {
+            (const block_q8_K *)vy_ptrs[y + 0],
+            (const block_q8_K *)vy_ptrs[y + 1],
+        };
+        q4_K_4x4_gemm_scattered_K<2>(nb, s_ptrs + y, b_ptr_start, ab, nc);
+    } else if (rem == 1) {
+        ggml_gemv_q4_K_4x4_q8_K(n, s_ptrs[y], 0, vx, vy_ptrs[y], 1, nc);
+    }
+}
+
+void ggml_gemm_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const block_q4_Kx4 * b_ptr_start = (const block_q4_Kx4 *)vx;
+    const block_q8_K   * a_ptr_start = (const block_q8_K *)vy;
+
+    GGML_ASSERT(nc % 4 == 0);
+    GGML_ASSERT(n % QK_K == 0);
+
+    int y = 0;
+    for (; y + 3 < nr; y += 4) {
+        float * sp[4] = {
+            s + (size_t)(y + 0) * bs,
+            s + (size_t)(y + 1) * bs,
+            s + (size_t)(y + 2) * bs,
+            s + (size_t)(y + 3) * bs,
+        };
+        const block_q8_K * ab[4] = {
+            a_ptr_start + (size_t)(y + 0) * nb,
+            a_ptr_start + (size_t)(y + 1) * nb,
+            a_ptr_start + (size_t)(y + 2) * nb,
+            a_ptr_start + (size_t)(y + 3) * nb,
+        };
+        q4_K_4x4_gemm_scattered_K<4>(nb, sp, b_ptr_start, ab, nc);
+    }
+    if (y < nr) {
+        ggml_gemv_q4_K_4x4_q8_K(n, s + (size_t)y * bs, bs, vx, a_ptr_start + (size_t)y * nb, nr - y, nc);
+    }
+}
+#endif

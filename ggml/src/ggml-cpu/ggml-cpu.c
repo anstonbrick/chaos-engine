@@ -15,6 +15,9 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#if defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__)
+int ggml_cpu_try_fuse_moe_q4k_4x4(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, const struct ggml_cplan * cplan);
+#endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -3280,6 +3283,15 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+#if defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__)
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        const int n_fused = ggml_cpu_try_fuse_moe_q4k_4x4(cgraph, node_n, params, cplan);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+#endif
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
