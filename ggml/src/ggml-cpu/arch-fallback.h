@@ -107,7 +107,9 @@
 #if !(defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__))
 #define ggml_gemv_iq4_nl_4x4_q8_0_generic ggml_gemv_iq4_nl_4x4_q8_0
 #endif
+#if !(defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__))
 #define ggml_gemv_mxfp4_4x4_q8_0_generic ggml_gemv_mxfp4_4x4_q8_0
+#endif
 #define ggml_gemv_q8_0_4x4_q8_0_generic ggml_gemv_q8_0_4x4_q8_0
 #define ggml_gemv_q8_0_4x8_q8_0_generic ggml_gemv_q8_0_4x8_q8_0
 #define ggml_gemm_q1_0_4x4_q8_0_generic ggml_gemm_q1_0_4x4_q8_0
@@ -122,7 +124,9 @@
 #if !(defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__))
 #define ggml_gemm_iq4_nl_4x4_q8_0_generic ggml_gemm_iq4_nl_4x4_q8_0
 #endif
+#if !(defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__))
 #define ggml_gemm_mxfp4_4x4_q8_0_generic ggml_gemm_mxfp4_4x4_q8_0
+#endif
 #define ggml_gemm_q8_0_4x4_q8_0_generic ggml_gemm_q8_0_4x4_q8_0
 #define ggml_gemm_q8_0_4x8_q8_0_generic ggml_gemm_q8_0_4x8_q8_0
 #elif defined(__POWERPC__) || defined(__powerpc__)

@@ -266,7 +266,9 @@ void ggml_gemv_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 void ggml_gemm_q4_K_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q4_K_4x4_q8_K_scattered(int n, float * const * s_ptrs, const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int nr, int nc);
 void ggml_gemm_iq4_nl_4x4_q8_0_scattered(int n, float * const * s_ptrs, const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int nr, int nc);
+void ggml_gemm_mxfp4_4x4_q8_0_scattered(int n, float * const * s_ptrs, const void * GGML_RESTRICT vx, const void * const * vy_ptrs, int nr, int nc);
 int  ggml_cpu_try_fuse_moe_q4k_4x4(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, const struct ggml_cplan * cplan);
+int  ggml_cpu_try_fuse_moe_mxfp4_4x4(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, const struct ggml_cplan * cplan);
 #endif
 
 #if defined(__cplusplus)

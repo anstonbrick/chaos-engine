@@ -17,6 +17,7 @@
 #include "tiled/tiled.h"
 #if defined(__x86_64__) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__F16C__) && !defined(__AVX2__)
 int ggml_cpu_try_fuse_moe_q4k_4x4(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, const struct ggml_cplan * cplan);
+int ggml_cpu_try_fuse_moe_mxfp4_4x4(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, const struct ggml_cplan * cplan);
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -3289,6 +3290,10 @@ static int ggml_cpu_try_fuse_ops(
         const int n_fused = ggml_cpu_try_fuse_moe_q4k_4x4(cgraph, node_n, params, cplan);
         if (n_fused > 0) {
             return n_fused;
+        }
+        const int n_fused_mx = ggml_cpu_try_fuse_moe_mxfp4_4x4(cgraph, node_n, params, cplan);
+        if (n_fused_mx > 0) {
+            return n_fused_mx;
         }
     }
 #endif
